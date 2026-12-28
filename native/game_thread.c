@@ -2,7 +2,8 @@
  *
  * 1) prepare(address of an object) compares the function that UE4SS uses as ProcessEvent with
  *    the exe. UE4SS takes it from a fixed place in the table of virtual functions, which can be
- *    different in a modified engine. If it is, the right one is searched nearby and set.
+ *    different in a modified engine. If it is, the right one is searched nearby and set. The
+ *    exe of a Steam game can be encrypted, then only its code in memory can be recognized.
  * 2) start_pump(true) runs the ExecuteInGameThread() callbacks of UE4SS from the message queue of
  *    the game thread, about once per frame. UE4SS itself only runs them when its hook of
  *    ProcessEvent works, and that never happened here.
@@ -100,6 +101,15 @@ static BOOL OriginalCode(Byte *exe, HANDLE file, Byte *function, Byte *code)
     return ReadFile(file, code, CODE_BYTES, &read, NULL) && read == CODE_BYTES;
 }
 
+/* First bytes of a function as they are in memory */
+static BOOL CurrentCode(Byte *exe, Byte *function, Byte *code)
+{
+    IMAGE_SECTION_HEADER *section = SectionOf(exe, function);
+    SIZE_T read = 0;
+    if (section == NULL || !(section->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return FALSE;
+    return ReadProcessMemory(GetCurrentProcess(), function, code, CODE_BYTES, &read) && read == CODE_BYTES;
+}
+
 /* UE4SS: std::unordered_map<std::wstring, uint32>, a linked list of its entries */
 static DWORD *LayoutEntry(Byte *map, const wchar_t *name)
 {
@@ -140,7 +150,7 @@ __declspec(dllexport) int prepare(void *L)
     DWORD *entry;
     char path[MAX_PATH];
     HANDLE file;
-    int i, k, index, found = -1, matches = 0;
+    int i, k, index, pass, found = -1, matches = 0;
 
     if (object == NULL || processEvent == NULL || map == NULL || (entry = LayoutEntry(map, L"ProcessEvent")) == NULL) {
         Log("prepare: argument type 0x%02X", *(Byte **)((Byte *)L + 0x20) ? (**(Byte ***)((Byte *)L + 0x20))[24] : 0);
@@ -155,26 +165,33 @@ __declspec(dllexport) int prepare(void *L)
     GetModuleFileNameA(NULL, path, MAX_PATH);
     file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) { Log("Can't read %s", path); return 0; }
+  /* First the code in the file, then in memory, where the entry of UE4SS is already hooked */
+  for (pass = 0; pass < 2 && matches != 1; pass++) {
+    matches = 0;
+    Log(pass == 0 ? "Code in the file:" : "Code in memory:");
     for (i = 0; i < 2 * AROUND + 3; i++) {
         Byte **slot = vtable + index - AROUND + i;
         char text[CODE_BYTES * 3 + 1];
-        known[i] = slot >= vtable && SectionOf(exe, (Byte *)slot) != NULL && OriginalCode(exe, file, *slot, code[i]);
+        known[i] = slot >= vtable && SectionOf(exe, (Byte *)slot) != NULL
+            && (pass == 0 ? OriginalCode(exe, file, *slot, code[i]) : CurrentCode(exe, *slot, code[i]));
         text[0] = 0;
         if (known[i]) for (k = 0; k < CODE_BYTES; k++) sprintf(text + 3 * k, "%02X ", code[i][k]);
         Log("%c %3d  exe+%08llX  %s", i == AROUND ? '>' : ' ', index - AROUND + i, known[i] ? (ULONGLONG)(*slot - exe) : 0, text);
     }
-    CloseHandle(file);
-    if (known[AROUND]) {        /* still the original code, or did the hook change it? */
+    if (pass == 0 && known[AROUND]) {       /* still the original code, or did the hook change it? */
         BOOL same = memcmp(vtable[index], code[AROUND], 16) == 0;
         Log("Entry %d is %s", index, same ? "NOT hooked" : "hooked");
     }
 
     for (i = 0; i < 2 * AROUND + 1; i++) {
-        if (known[i] && known[i + 1] && known[i + 2] && IsBig(code[i]) && ReturnsLocal(code[i + 1]) && ReturnsFalse(code[i + 2])) {
+        if (known[i] && known[i + 1] && known[i + 2] && ReturnsLocal(code[i + 1]) && ReturnsFalse(code[i + 2])
+            && (IsBig(code[i]) || (pass == 1 && i == AROUND))) {
             found = i;
             matches++;
         }
     }
+  }
+    CloseHandle(file);
     if (matches == 1) {
         if (found == AROUND) { Log("ProcessEvent is right."); return 1; }
         index += found - AROUND;

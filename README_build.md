@@ -13,7 +13,7 @@ Intensity is 1.0 and there is no direction unless noted. `_l/r` means two events
 | `explosionhit` | Damage right after an explosion within 12 m | 300 - 500 ms | 0.4 - 1.0 by damage, angle |
 | `impact` | Damage without a direction | 200 - 400 ms | 0.4 - 1.0 by damage |
 | `death` | Player dies | any | |
-| `heal` | **Repeats** every second while health comes back | 1000 ms | |
+| `heal` | **Repeats** every second while health rises, not in the first 2 s after a hit | 1000 ms | 0.4 |
 | `explosionnearby` | Explosion within 50 m | 500 - 1000 ms | 1.0 - 0.25 by distance, angle |
 | `recoil_l/r` | Gun fired | 100 ms | SMG 0.6, pistol 0.7, flare gun 0.9, revolver and others up to 1.0 |
 | `reload_l/r` | Magazine goes into the gun in that hand | 100 - 200 ms | |
@@ -23,7 +23,7 @@ Intensity is 1.0 and there is no direction unless noted. `_l/r` means two events
 | `grab_l/r` | Hand grabs anything else (guns, levers, ...) | 50 - 100 ms | |
 | `zipline_l/r` | **Repeats** every 480 ms while hanging on a zipline with that hand | 500 ms | 0.4 - 1.0 by speed |
 | `skiing` | **Repeats** every 480 ms while skiing on the ground | 500 ms | 0.15 - 0.6 by speed |
-| `skiturn_l/r` | **Repeats** every 480 ms during a sharp turn to that side | 500 ms | 0.3 - 1.0 by sharpness |
+| `skiturn_l/r` | **Repeats** every 480 ms during a turn to that side | 500 ms | 0.4 - 1.0 by sharpness |
 | `land` | Landing after a jump on skis | 200 - 300 ms | 0.4 - 1.0 by time in the air |
 | `skicrash` | A collision on skis that hurts | 300 - 500 ms | |
 | `rumble` | Camera shake without an explosion | 500 ms | scale of the shake |
@@ -34,14 +34,15 @@ Directional patterns should be drawn on the **front** of the vest; the mod rotat
 
 The mod has no hooks. The blueprints of this game are compiled to C++, and that code calls its functions directly, so UE4SS wouldn't notice most of the calls. The mod reads the game's objects many times per second instead and compares the values with the last pass.
 
-- **Player:** `BP_BlackPawn_C`, only while the state of the game instance is 4 (mission).
+- **Player:** `BP_BlackPawn_C`. In the pause menu, the player controls a different pawn.
 - **Hands:** `CurrentPartners` of both hand couplers. The outer of a partner is the thing that is held. `BlackPlayerClimbingInventory` tells if it can be climbed on.
-- **Recoil:** bullets in the magazine and the chamber together, while the trigger is pressed. For guns that never run out, `bFiredLastFrame`.
+- **Recoil:** bullets in the magazine and the chamber together, unless the other hand holds the gun to cock it. For guns that never run out, `bFiredLastFrame`.
 - **Hits:** `CurrentHealth`. The compiled blueprint keeps the arguments of its last health event as properties (`K2Node_ComponentBoundEvent_SourceDirection`), which tell the direction. It isn't documented if that points to the shooter or away from him, so the mod compares it with the enemies in combat until it is clear.
 - **Explosions:** `IsDestroyed` of the barrels, impacts of the player's grenades, dead snowmobiles, mines and grenades that disappear, and particle systems with "Explosi" or "Grenade" in their name. Two within 5 m and 0.7 s count as one.
-- **Skiing:** `BP_VehicleSkisV2_C`, the "vehicle" of the player while skiing.
+- **Skiing:** `BP_VehicleSkisV2_C`, the "vehicle" of the player while skiing. Turns are the average of the tilt of the head and the change of the direction of travel; `NormalisedTurnSharpness` is always 0.
+- **Healing:** rising `CurrentHealth`. `IsHealing` is already set by the hit.
 
-`lib\game_thread.dll` (source: `native\game_thread.c`) is the same as in PhantomCovertOps_bhaptics. It runs the mod in the game thread and writes what it finds to `game_thread.log` next to `main.lua`.
+`lib\game_thread.dll` (source: `native\game_thread.c`) is the one of PhantomCovertOps_bhaptics, but also recognizes the game's code in memory, because the exe of FRACKED is encrypted. It runs the mod in the game thread and writes what it finds to `game_thread.log` next to `main.lua`.
 
 `lib\memory_reader.dll` (source: `native\memory_reader.c`) is the same as in RedMatter2_bhaptics. It only reads, and is needed for explosions: UE4SS can't list the actors of a level or the engine's particle systems. The offsets are at "Memory" in `main.lua`; after a game update, only these could be wrong. It includes [Lua 5.4](https://www.lua.org/) (MIT license).
 

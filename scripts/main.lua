@@ -19,7 +19,7 @@ local DEBUG       = true     -- true: log effects, state changes and timing. Set
 
 local PAUSE_MS      = 10     -- pause between two passes
 local BLAST_MS      = 30     -- how often explosions are looked for
-local SLOW_MS       = 100    -- pause menu, camera shakes
+local SLOW_MS       = 100    -- camera shakes
 local LEVELS_MS     = 500    -- how often the streamed levels are checked for new barrels, snowmobiles, ...
 local SEARCH_MS     = 2000   -- how often the local player is searched for at the start
 local READY_MS      = 1000   -- the same player has to be there for so long and for
@@ -31,18 +31,25 @@ local HEARTBEAT_SLOW_MS = 2000   -- heartbeat interval just below LOW_HEALTH ...
 local HEARTBEAT_FAST_MS = 1000   -- ... and close to death
 local HEARTBEAT_FAST_AT = 0.05
 local HEAL_MS       = 1000   -- healing: the pattern starts again after this time
+local HEAL_POWER    = 0.4    -- and its intensity
+local HEAL_WAIT_MS  = 2000   -- no healing effect so soon after a hit
 
-local SHOT_MS       = 50     -- two shots of the same gun are at least so far apart
-local TRIGGER_MS    = 200    -- a bullet only counts as fired if the trigger was pressed within this time
+local SHOT_MS       = 60     -- two shots of the same gun are at least so far apart
+local COCK_MS       = 300    -- no shot so soon after the other hand held the same gun: it's being cocked
 
 local ZIPLINE_MS    = 480    -- zipline: the 500 ms pattern starts again after this time
 local SKI_MS        = 480    -- same for skiing
 local SKI_MIN_SPEED = 0.05   -- share of the top speed where skiing can be felt
 local SKI_POWER     = { 0.15, 0.6 }  -- intensity of skiing when slow and at top speed
-local TURN_MIN      = 0.3    -- sharpness (0 - 1) from which a turn can be felt
+local SKI_GRACE_MS  = 150    -- shorter bumps don't interrupt skiing and turning
+local TURN_MS       = 100    -- how often the direction of travel is measured
+local TURN_RATE     = 40     -- turning so many degrees per second counts as a full turn ...
+local TURN_TILT     = 25     -- ... and so does tilting the head this far; the mod uses the average
+local TURN_MIN      = 0.2    -- share of a full turn from which it can be felt
 local AIR_MIN_MS    = 250    -- shorter jumps have no landing effect
 local AIR_FULL_MS   = 1500   -- landing has full intensity after so much time in the air
 
+local ENEMY_FAR     = 6000   -- enemies within this distance (cm) can be the reason for a hit
 local BLAST_NEAR    = 600    -- explosions: distance (cm) with full intensity
 local BLAST_FAR     = 5000   -- nothing beyond this distance
 local BLAST_HIT_MS  = 400    -- damage so soon after an explosion ...
@@ -234,12 +241,6 @@ local function ToVector(v)
     return nil
 end
 
-local function LocationOf(actor)
-    if actor == nil or not canCall then return nil end
-    local ran, location = pcall(function() return actor:K2_GetActorLocation() end)
-    return ran and ToVector(location) or nil
-end
-
 -- Calls func(item) for every entry of an array property. Never read outside of 1..#: UE4SS
 -- would make the game's array longer then!
 local function Each(obj, name, func)
@@ -264,17 +265,6 @@ local function ClassOf(obj)
     if not IsValid(obj) then return "none" end
     local ran, name = pcall(function() return obj:GetFullName() end)
     return ran and type(name) == "string" and name:match("^%S+") or "none"
-end
-
--- Function libraries of the game. They stay until the game is closed, so they can be kept.
-local libraries = {}
-local function Library(path)
-    if libraries[path] == nil then
-        local found = StaticFindObject(path)
-        libraries[path] = IsValid(found) and found or false
-        if not libraries[path] then LogOnce("Not found: " .. path) end
-    end
-    return libraries[path] or nil
 end
 
 local function Valid(obj) return IsValid(obj) and obj or nil end
@@ -400,14 +390,13 @@ end
 
 -- ─── State ────────────────────────────────────────────────────────────────────
 -- No game objects are kept between passes: a stale reference can crash the game. The
--- exceptions are the engine's local player and the function library, see above.
+-- exception is the engine's local player.
 
 local SIDES = { "L", "R" }
 
 local localPlayer
 local playerAddress, playerPath, playerSince, playerPasses, readyAt = nil, nil, 0, 0, nil
-local paused, checkedAt = false, -100000
-local hands, guns, health, healing, dead, ski, shakes
+local hands, guns, health, healing, hitAt, healAt, dead, ski, shakes
 local blasts, levels, pools, playing
 
 -- Things that have to be looked at again after a pause
@@ -416,6 +405,7 @@ local function ResetState()
     hands      = {}         -- side -> address of what it holds, nil: not looked yet
     guns       = {}         -- address -> bullets, magazine, ...
     health, healing, dead = nil, false, false
+    hitAt, healAt = -100000, -100000
     ski        = {}
     shakes     = nil
     blasts     = {}         -- explosions of the last moments
@@ -435,14 +425,24 @@ end
 
 -- ─── Direction ────────────────────────────────────────────────────────────────
 
--- Where the player's head is and which way it faces
+-- What the camera saw in the last frame. Works without calling a function of the game.
+local function Camera(player)
+    local manager = Prop(Prop(player, "Controller"), "PlayerCameraManager")
+    local view = Struct(Struct(manager, "CameraCachePrivate"), "POV")
+    local at, rotation = ToVector(Struct(view, "Location")), Struct(view, "Rotation")
+    return at, Value(rotation, "Yaw"), Value(rotation, "Roll")
+end
+
+-- Where the player's head is, which way it faces and how far it is tilted to the right (degrees)
 local function Head(player)
     local head = Prop(player, "Head")
     local at = ToVector(Call(head, "K2_GetComponentLocation"))
     local rotation = Call(head, "K2_GetComponentRotation")
-    local ran, yaw = pcall(function() return rotation.Yaw end)
-    if at == nil or not ran or type(yaw) ~= "number" then return nil end
-    return at, yaw
+    local yaw, roll = Value(rotation, "Yaw"), Value(rotation, "Roll")
+    if at and yaw then return at, yaw, roll end
+    at, yaw, roll = Camera(player)
+    if at and yaw then return at, yaw, roll end
+    return nil
 end
 
 -- bHaptics angle of a world direction that points from the player to the source.
@@ -458,8 +458,7 @@ end
 local function Explosion(player, place, source)
     if place == nil then return end
     local now, at = NowMs(), Head(player)
-    if at == nil then return end
-    local distance = Distance(at, place)
+    local distance = at and Distance(at, place) or BLAST_HIT_CM
     for i = #blasts, 1, -1 do
         local blast = blasts[i]
         if now - blast.time > 2000 then
@@ -469,10 +468,10 @@ local function Explosion(player, place, source)
         end
     end
     blasts[#blasts + 1] = { time = now, place = place, distance = distance }
-    Debug("Explosion: %s, %.0f cm away", source, distance)
+    Debug("Explosion: %s, %.0f cm away%s", source, distance, at and "" or " (guessed, head not found)")
     if distance > BLAST_FAR or not Settled() then return end
     Effect("ExplosionNearby", 1.0 - 0.75 * Share(distance, BLAST_NEAR, BLAST_FAR),
-        VestAngle(player, place.X - at.X, place.Y - at.Y))
+        at and VestAngle(player, place.X - at.X, place.Y - at.Y))
 end
 
 -- An explosion that can be the reason for a hit right now
@@ -491,6 +490,7 @@ local EXPLODING = {
     { "^BP_NPC_Boomer_C",                 "boomer" },
     { "^BP_BlasterMine_C",                "gone" },
     { "^BP_FragGrenade_C",                "gone" },
+    { "^BP_NPC_",                         "enemy" },     -- only to know where hits come from
 }
 
 local function WatchOf(actor)
@@ -520,7 +520,7 @@ local function LevelTick(player, address)
     end
     levels[address] = new
     if old == nil then
-        Debug("Level with %d actors, %d of them can explode", count, #new.watches)
+        Debug("Level with %d actors, %d of them matter", count, #new.watches)
         return
     end
     for _, watch in ipairs(old.watches) do
@@ -529,8 +529,8 @@ local function LevelTick(player, address)
 end
 
 local function WatchTick(player, watch)
-    if ReadPointer(watch.actor + OBJECT_CLASS) ~= watch.class then return end
     local kind, state = watch.kind, nil
+    if kind == "enemy" or ReadPointer(watch.actor + OBJECT_CLASS) ~= watch.class then return end
     if kind == "barrel" then
         state = ReadByte(watch.actor + BARREL_DESTROYED)
     elseif kind == "boomer" then
@@ -662,6 +662,7 @@ local votes = 0         -- positive: points to the shooter
 local function HitDirection(player)
     local d = ToVector(Struct(player, "K2Node_ComponentBoundEvent_SourceDirection"))
     if d == nil then return nil end
+    Debug("Hit direction of the game: %.2f %.2f %.2f", d.X, d.Y, d.Z)
     local length = math.sqrt(d.X * d.X + d.Y * d.Y)
     if length < 0.001 then return nil end
     local dx, dy = d.X / length, d.Y / length
@@ -669,16 +670,19 @@ local function HitDirection(player)
     local at = Head(player)
     if at and math.abs(votes) < 20 then
         local to, from = -1, -1
-        local manager = Valid(Call(Library("/Script/Black.Default__BlackCoreLibrary"), "GetCombatManager", player))
-        Each(manager, "InCombatEnemies", function(controller)
-            local place = LocationOf(Prop(Valid(controller), "Pawn"))
-            if place == nil then return end
-            local ex, ey = place.X - at.X, place.Y - at.Y
-            local size = math.sqrt(ex * ex + ey * ey)
-            if size < 1 then return end
-            local match = (dx * ex + dy * ey) / size
-            to, from = math.max(to, match), math.max(from, -match)
-        end)
+        for _, level in pairs(levels) do
+            for _, watch in ipairs(level.watches) do
+                local place = (watch.kind == "enemy" or watch.kind == "boomer") and RootLocation(watch.actor)
+                if place and Distance(at, place) < ENEMY_FAR then
+                    local ex, ey = place.X - at.X, place.Y - at.Y
+                    local size = math.sqrt(ex * ex + ey * ey)
+                    if size > 1 then
+                        local match = (dx * ex + dy * ey) / size
+                        to, from = math.max(to, match), math.max(from, -match)
+                    end
+                end
+            end
+        end
         if to > 0.9 and from < 0.7 then votes = votes + 1
         elseif from > 0.9 and to < 0.7 then votes = votes - 1 end
         Debug("Hit direction (%.2f, %.2f): enemy that way %.2f, the other way %.2f, votes %d", dx, dy, to, from, votes)
@@ -721,12 +725,18 @@ local function HealthTick(player)
         Debug("Back to life")
         return
     end
-    if old and new < old - 0.001 and Settled() and not Throttled("Hit", 80) then HitEffect(player, old, new) end
+    if old and new < old - 0.001 then
+        hitAt = NowMs()
+        if Settled() and not Throttled("Hit", 80) then HitEffect(player, old, new) end
+    elseif old and new > old then
+        healAt = NowMs()
+    end
 
-    local now = Value(component, "IsHealing") == true and new < 0.999
+    -- IsHealing is already set by the hit itself, so this looks at the health
+    local now = NowMs() - healAt < 300 and NowMs() - hitAt > HEAL_WAIT_MS and new < 0.999
     if now ~= healing then Debug("Healing: %s at %.2f", tostring(now), new) end
     healing = now
-    Loop("Heal", healing and Settled(), HEAL_MS)
+    Loop("Heal", healing and Settled(), HEAL_MS, HEAL_POWER)
 
     if new < LOW_HEALTH and Settled() then
         local severity = Share(LOW_HEALTH - new, 0, LOW_HEALTH - HEARTBEAT_FAST_AT)
@@ -746,7 +756,8 @@ local RECOIL_POWER = {
 
 local function OtherSide(side) return side == "L" and "R" or "L" end
 
-local function GunTick(gun, address, class, side)
+-- cocking: the other hand holds the same gun
+local function GunTick(gun, address, class, side, cocking)
     local old, now = guns[address], NowMs()
     local magazine = Prop(gun, "CurrentMagazineReference")
     local new = {
@@ -755,28 +766,33 @@ local function GunTick(gun, address, class, side)
         bullets   = Value(magazine, "CurrentBulletCount") or 0,
         chambered = Value(gun, "bIsRoundChambered") == true,
         fired     = Value(gun, "bFiredLastFrame") == true,
-        triggerAt = Value(gun, "bIsTriggerPressed") == true and now or (old and old.triggerAt) or -100000,
+        trigger   = Value(gun, "bIsTriggerPressed") == true,
+        cockedAt  = cocking and now or (old and old.cockedAt) or -100000,
         shotAt    = old and old.shotAt or -100000,
     }
     new.live   = Value(gun, "bIsChamberedRoundLive") == true
     new.total  = new.bullets + (new.live and 1 or 0)
-    new.counts = old and old.counts     -- this gun loses bullets, so the game's flag isn't needed
     if old == nil or old.side ~= side then
         Debug("Gun %s: %s, %d bullets", side, class, new.total)
         return new
     end
 
-    -- A bullet less in magazine and chamber together. Cocking the gun only moves one from the
-    -- magazine to the chamber. The last shot can also throw out the magazine. Guns that never
-    -- run out only have the game's flag.
-    local pulled = now - new.triggerAt < TRIGGER_MS
-    local spent = pulled and (new.magazine == old.magazine and new.total < old.total
-        or new.magazine ~= old.magazine and old.live and not new.live)
-    new.counts = new.counts or spent
-    local flag = pulled and not new.counts and new.fired
-        and Value(gun, "K2Node_CustomEvent_bWasFiringSuccessful") ~= false
-    if (spent or flag) and now - new.shotAt > SHOT_MS then
-        if not spent then Debug("Shot without a bullet less") end
+    if DEBUG and (new.total ~= old.total or new.live ~= old.live or new.fired ~= old.fired or new.trigger ~= old.trigger) then
+        Debug("Gun %s: magazine %d, chamber %s, fired %s, trigger %s", side, new.bullets, new.live and "live" or "empty",
+            tostring(new.fired), tostring(new.trigger))
+    end
+
+    -- A bullet less in magazine and chamber together. The last shot can also throw out the
+    -- magazine, and the flare gun always does. The game's flag is for guns that never run out.
+    -- The trigger can't be used: it is often released again before the mod sees it.
+    local spent
+    if new.magazine == old.magazine then
+        spent = new.total < old.total
+    else
+        spent = old.live and not new.live or class:find("Flare", 1, true) ~= nil and new.magazine == nil and old.total > 0
+    end
+    local flag = new.fired and not old.fired and Value(gun, "K2Node_CustomEvent_bWasFiringSuccessful") ~= false
+    if (spent or flag) and now - new.cockedAt > COCK_MS and now - new.shotAt > SHOT_MS then
         new.shotAt = now
         local power = 0.8
         for _, entry in ipairs(RECOIL_POWER) do
@@ -825,7 +841,8 @@ local function HandsTick(player)
                 or partner == AddressOf(Prop(item.actor, "RightHandHandleCouplerReference"))
             if isGun then
                 local gun = AddressOf(item.actor)
-                newGuns[gun] = GunTick(item.actor, gun, item.class, side)
+                local other = held[OtherSide(side)]
+                newGuns[gun] = GunTick(item.actor, gun, item.class, side, other ~= nil and AddressOf(other.actor) == gun)
             elseif item.class:find("Zipline", 1, true) then
                 zipping[side] = Value(item.actor, "bAtZiplineEnd") ~= true
                 local speed, max = Value(item.actor, "Speed"), Value(item.actor, "MaxSpeed")
@@ -850,6 +867,37 @@ end
 
 -- ─── Skiing ───────────────────────────────────────────────────────────────────
 
+-- 0 .. 1 to the right, 0 .. -1 to the left. The game steers with the tilt of the head, and its own
+-- value for the sharpness of a turn is always 0. So this takes the tilt together with how fast
+-- the direction of travel really changes.
+local function TurnShare(player, vehicle)
+    local now = NowMs()
+    if not ski.placeAt or now - ski.placeAt >= TURN_MS then
+        local place = ToVector(Struct(Prop(vehicle, "RootComponent"), "RelativeLocation"))
+        local last, seconds = ski.place, (now - (ski.placeAt or now)) / 1000
+        if place and last and seconds > 0 and seconds < 0.5 then
+            local dx, dy = place.X - last.X, place.Y - last.Y
+            local heading = dx * dx + dy * dy > 100 and math.deg(math.atan(dy, dx)) or nil
+            if heading and ski.heading then
+                local rate = ((heading - ski.heading + 180) % 360 - 180) / seconds
+                ski.rate = 0.6 * (ski.rate or 0) + 0.4 * math.max(-120, math.min(120, rate))
+            else
+                ski.rate = nil
+            end
+            ski.heading = heading
+        else
+            ski.rate, ski.heading = nil, nil
+        end
+        ski.place, ski.placeAt = place, now
+    end
+    local _, _, roll = Head(player)
+    local function Limit(value, full) return value and math.max(-1, math.min(1, value / full)) end
+    local rate, tilt = Limit(ski.rate, TURN_RATE), Limit(roll, TURN_TILT)
+    ski.tilt = roll
+    if rate and tilt then return (rate + tilt) / 2 end
+    return rate or tilt or 0
+end
+
 local function SkiTick(player)
     local vehicle = Prop(player, "CurrentBlackVehicle") or Prop(Prop(player, "BlackVehicleOverseer"), "CurrentActiveVehicle")
     local class = vehicle and ClassOf(vehicle) or "none"
@@ -864,7 +912,6 @@ local function SkiTick(player)
         Loop("SkiTurn_R", false)
         return
     end
-    speed = math.min(math.abs(speed), 1)
     local now, onGround = NowMs(), Value(vehicle, "bInOnLandThisFrame") == true
 
     if onGround then
@@ -873,6 +920,8 @@ local function SkiTick(player)
             Effect("Land", 0.4 + 0.6 * Share(now - ski.airSince, AIR_MIN_MS, AIR_FULL_MS))
         end
         ski.airSince = nil
+        ski.groundAt = now
+        ski.speed = math.min(math.abs(speed), 1)
     elseif ski.wasOnGround then
         ski.airSince = now
     end
@@ -886,18 +935,16 @@ local function SkiTick(player)
     end
     ski.crashed = crashed
 
-    local sharpness = Value(vehicle, "NormalisedTurnSharpness") or 0
-    local side = Value(vehicle, "K2Node_CustomEvent_IsTurningRight") == true and "R" or "L"
-    local moving = onGround and speed > SKI_MIN_SPEED
-    local turning = moving and math.abs(sharpness) > TURN_MIN
-    local turn = 0.3 + 0.7 * Share(math.abs(sharpness), TURN_MIN, 1)
-    Loop("Skiing", moving, SKI_MS, SKI_POWER[1] + (SKI_POWER[2] - SKI_POWER[1]) * speed)
-    Loop("SkiTurn_L", turning and side == "L", SKI_MS, turn)
-    Loop("SkiTurn_R", turning and side == "R", SKI_MS, turn)
-    if DEBUG and not Throttled("SkiLog", 2000) then
-        Debug("Skis: speed %.2f, ground %s, sharpness %.2f, turning %s, skis %.2f %.2f, braking %.2f", speed, tostring(onGround),
-            sharpness, side, Value(vehicle, "LeftSkiLocalYawNormalised") or 0, Value(vehicle, "RightSkiLocalYawNormalised") or 0,
-            Value(vehicle, "BrakingValue") or 0)
+    -- The skis lose the ground for a moment all the time, and the speed is 0 then
+    local moving = ski.groundAt ~= nil and now - ski.groundAt < SKI_GRACE_MS and ski.speed > SKI_MIN_SPEED
+    local turn = TurnShare(player, vehicle)
+    local power = 0.4 + 0.6 * Share(math.abs(turn), TURN_MIN, 0.8)
+    Loop("Skiing", moving, SKI_MS, SKI_POWER[1] + (SKI_POWER[2] - SKI_POWER[1]) * (ski.speed or 0))
+    Loop("SkiTurn_L", moving and turn < -TURN_MIN, SKI_MS, power)
+    Loop("SkiTurn_R", moving and turn > TURN_MIN, SKI_MS, power)
+    if DEBUG and not Throttled("SkiLog", 500) then
+        Debug("Skis: speed %.2f, ground %s, turn %.2f (%.0f degrees per second, head tilted %.0f)", ski.speed or 0,
+            tostring(onGround), turn, ski.rate or 0, ski.tilt or 0)
     end
 end
 
@@ -924,8 +971,6 @@ local function ShakeTick(player)
 end
 
 -- ─── Player ───────────────────────────────────────────────────────────────────
-
-local MISSION = 4       -- EBlackState
 
 -- The player once it is safe to call its functions, otherwise nil. The pawn is taken from
 -- the engine's local player at every pass, so one of an old level isn't used anymore.
@@ -954,7 +999,6 @@ local function ReadyPlayer()
         Debug("Player: %s", path or "none")
         playerPath, playerAddress = path, address
         playerSince, playerPasses, readyAt = NowMs(), 0, nil
-        paused = false
         ResetState()
         ResetLevel()
     end
@@ -964,22 +1008,9 @@ local function ReadyPlayer()
     if readyAt == nil then
         if playerPasses < READY_PASSES or NowMs() - playerSince < READY_MS then return nil end
         readyAt = NowMs()
-        Library("/Script/Black.Default__BlackCoreLibrary")      -- searching takes a moment, so not in a fight
         Debug("Player is ready.")
     end
 
-    -- Paused or loading
-    if NowMs() - checkedAt > SLOW_MS then
-        checkedAt = NowMs()
-        local state = Call(Prop(Prop(localPlayer, "ViewportClient"), "GameInstance"), "GetState")
-        local now = type(state) == "number" and state ~= MISSION
-        if now ~= paused then
-            Debug("Game state: %s", tostring(state))
-            paused, readyAt = now, NowMs()
-            ResetState()
-        end
-    end
-    if paused then return nil end
     return pawn
 end
 
@@ -1075,10 +1106,11 @@ local object = StaticFindObject("/Script/CoreUObject.Default__Object")
 if object:IsValid() then
     local address = object:GetAddress()
     canCall = Prepare(address) == address
+    Debug("The game's functions can%s be called", canCall and "" or "not")
 end
 local pumping = StartPump(true) == true
 if DEBUG or not canCall or not pumping then LogNative() end
-if not canCall then Log("WARNING: The game's functions can't be called: most effects won't work.") end
+if not canCall then Log("WARNING: The game's functions can't be called: most effects still work, but not all.") end
 if not pumping then Log("ERROR: Could not start the main loop.") end
 
 ExecuteWithDelay(500, Next)
