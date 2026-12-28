@@ -13,7 +13,7 @@ local API_KEY = "bGlhbJuK1233mzYMsH2p"
 
 local MOD_VERSION = "1.0.0"  -- keep in sync with the release tag (v1.0.0)
 local MOD_TAG     = "[Fracked_bhaptics] "
-local DEBUG       = true     -- true: log effects, state changes and timing. Set to false for a release!
+local DEBUG       = false     -- true: log effects, state changes and timing. Set to false for a release!
 
 -- ─── Tuning ───────────────────────────────────────────────────────────────────
 
