@@ -31,7 +31,7 @@ local HEARTBEAT_SLOW_MS = 2000   -- heartbeat interval just below LOW_HEALTH ...
 local HEARTBEAT_FAST_MS = 1000   -- ... and close to death
 local HEARTBEAT_FAST_AT = 0.05
 local HEAL_MS       = 1000   -- healing: the pattern starts again after this time
-local HEAL_POWER    = 0.4    -- and its intensity
+local HEAL_POWER    = 0.7    -- and its intensity
 local HEAL_WAIT_MS  = 2000   -- no healing effect so soon after a hit
 
 local SHOT_MS       = 60     -- two shots of the same gun are at least so far apart
@@ -789,7 +789,8 @@ local function GunTick(gun, address, class, side, cocking)
     if new.magazine == old.magazine then
         spent = new.total < old.total
     else
-        spent = old.live and not new.live or class:find("Flare", 1, true) ~= nil and new.magazine == nil and old.total > 0
+        -- The chamber of an empty gun is also cleared when a new magazine goes in
+        spent = new.magazine == nil and old.live and not new.live or class:find("Flare", 1, true) ~= nil and new.magazine == nil and old.total > 0
     end
     local flag = new.fired and not old.fired and Value(gun, "K2Node_CustomEvent_bWasFiringSuccessful") ~= false
     if (spent or flag) and now - new.cockedAt > COCK_MS and now - new.shotAt > SHOT_MS then
@@ -825,6 +826,36 @@ local function HeldBy(coupler)
     return result
 end
 
+-- The strange fruit is eaten when the hand lets go of it. That lets the player see enemies
+-- through walls for a moment, which the game calls battlefield intuition.
+local fruits = {}       -- side -> true if the hand holds a fruit that has come off the plant
+local intuition
+
+local function Hallucination(reason)
+    Debug("Hallucination: %s", reason)
+    if Settled() and not Throttled("Hallucination", 3000) then Effect("Hallucination") end
+end
+
+local function FruitTick(side, item)
+    if item and item.class:find("MushroomCap", 1, true) then
+        local picked = Value(item.actor, "bHasBeenPickedFromPlant") == true
+        if picked and not fruits[side] then Debug("Fruit %s: picked", side) end
+        fruits[side] = picked
+    elseif fruits[side] ~= nil then
+        if fruits[side] then Hallucination("fruit eaten") else Debug("Fruit %s: let go, still on the plant", side) end
+        fruits[side] = nil
+    end
+end
+
+local function IntuitionTick()
+    local instance = Prop(Prop(localPlayer, "ViewportClient"), "GameInstance")
+    local now = Value(Prop(instance, "BattlefieldIntuitionManager"), "bBattlefieldIntuitionEnabled")
+    if now == intuition then return end
+    Debug("Battlefield intuition: %s", tostring(now))
+    if now == true and intuition == false then Hallucination("battlefield intuition") end
+    intuition = now
+end
+
 local function HandsTick(player)
     local climbing = Prop(player, "BlackPlayerClimbingInventory")
     local held = { L = HeldBy(Prop(player, "NDNTCouplerHand_Left")), R = HeldBy(Prop(player, "NDNTCouplerHand_Right")) }
@@ -833,6 +864,7 @@ local function HandsTick(player)
 
     for _, side in ipairs(SIDES) do
         local item = held[side]
+        FruitTick(side, item)
         local address, isGun = item and AddressOf(item.partner) or 0, false
         if item then
             -- The other hand can hold the slide or the magazine slot of the same gun
@@ -1048,7 +1080,10 @@ local function Tick()
             Part("Explosions", BlastTick, player, Prop(Prop(localPlayer, "ViewportClient"), "World"))
         end
         Part("Health", HealthTick, player)
-        if not Throttled("Slow", SLOW_MS) then Part("Shakes", ShakeTick, player) end
+        if not Throttled("Slow", SLOW_MS) then
+            Part("Shakes",    ShakeTick, player)
+            Part("Intuition", IntuitionTick)
+        end
     end
 
     passes, busyMs = passes + 1, busyMs + NowMs() - start

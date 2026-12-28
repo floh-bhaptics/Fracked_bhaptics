@@ -13,7 +13,7 @@ Intensity is 1.0 and there is no direction unless noted. `_l/r` means two events
 | `explosionhit` | Damage right after an explosion within 12 m | 300 - 500 ms | 0.4 - 1.0 by damage, angle |
 | `impact` | Damage without a direction | 200 - 400 ms | 0.4 - 1.0 by damage |
 | `death` | Player dies | any | |
-| `heal` | **Repeats** every second while health rises, not in the first 2 s after a hit | 1000 ms | 0.4 |
+| `heal` | **Repeats** every second while health rises, not in the first 2 s after a hit | 1000 ms | 0.7 |
 | `explosionnearby` | Explosion within 50 m | 500 - 1000 ms | 1.0 - 0.25 by distance, angle |
 | `recoil_l/r` | Gun fired | 100 ms | SMG 0.6, pistol 0.7, flare gun 0.9, revolver and others up to 1.0 |
 | `reload_l/r` | Magazine goes into the gun in that hand | 100 - 200 ms | |
@@ -26,6 +26,7 @@ Intensity is 1.0 and there is no direction unless noted. `_l/r` means two events
 | `skiturn_l/r` | **Repeats** every 480 ms during a turn to that side | 500 ms | 0.4 - 1.0 by sharpness |
 | `land` | Landing after a jump on skis | 200 - 300 ms | 0.4 - 1.0 by time in the air |
 | `skicrash` | A collision on skis that hurts | 300 - 500 ms | |
+| `hallucination` | The strange fruit is eaten, or shows enemies through walls | 1000 - 2000 ms | |
 | `rumble` | Camera shake without an explosion | 500 ms | scale of the shake |
 
 Directional patterns should be drawn on the **front** of the vest; the mod rotates them.
@@ -40,6 +41,7 @@ The mod has no hooks. The blueprints of this game are compiled to C++, and that 
 - **Hits:** `CurrentHealth`. The compiled blueprint keeps the arguments of its last health event as properties (`K2Node_ComponentBoundEvent_SourceDirection`), which tell the direction. It isn't documented if that points to the shooter or away from him, so the mod compares it with the enemies in combat until it is clear.
 - **Explosions:** `IsDestroyed` of the barrels, impacts of the player's grenades, dead snowmobiles, mines and grenades that disappear, and particle systems with "Explosi" or "Grenade" in their name. Two within 5 m and 0.7 s count as one.
 - **Skiing:** `BP_VehicleSkisV2_C`, the "vehicle" of the player while skiing. Turns are the average of the tilt of the head and the change of the direction of travel; `NormalisedTurnSharpness` is always 0.
+- **Hallucination:** a `BP_MushroomCap_C` with `bHasBeenPickedFromPlant` leaves the hand, or `bBattlefieldIntuitionEnabled` of the game instance's manager turns on.
 - **Healing:** rising `CurrentHealth`. `IsHealing` is already set by the hit.
 
 `lib\game_thread.dll` (source: `native\game_thread.c`) is the one of PhantomCovertOps_bhaptics, but also recognizes the game's code in memory, because the exe of FRACKED is encrypted. It runs the mod in the game thread and writes what it finds to `game_thread.log` next to `main.lua`.
